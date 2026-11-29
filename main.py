@@ -30,7 +30,42 @@ RETRY_DELAY_SECONDS = 60
 
 
 class LoginError(Exception):
-    pass
+    """Rossz e-mail vagy jelszó: ezt neked kell javítani."""
+
+
+class SiteUnavailable(Exception):
+    """A WebInfo épp nem elérhető (karbantartás, szerverhiba): nincs teendő."""
+
+
+class PageChanged(Exception):
+    """A WebInfo felülete megváltozott: a kódot kell igazítani."""
+
+
+def _escape(text, title=False):
+    text = str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if title:
+        text = text.replace(":", "%3A").replace(",", "%2C")
+    return text
+
+
+def notify(level, title, message):
+    """Üzenet a naplóba, a GitHub futás összefoglalójába és az értesítő e-mailbe.
+
+    level: "notice" (siker), "warning" (nincs teendő) vagy "error" (teendő van).
+    """
+    print(f"{title}: {message}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::{level} title={_escape(title, True)}::{_escape(message)}")
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_file:
+        icon = {"notice": "✅", "warning": "⚠️", "error": "❌"}[level]
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write(f"## {icon} {title}\n\n{message}\n")
+
+
+def finish(level, title, message):
+    notify(level, title, message)
+    sys.exit(1 if level == "error" else 0)
 
 
 def describe_page(page, response):
@@ -41,6 +76,16 @@ def describe_page(page, response):
     except Exception:
         title = "?"
     return f"HTTP {status}, cím: {page.url}, oldalcím: \"{title}\""
+
+
+def open_page(page, url, what):
+    try:
+        response = page.goto(url, wait_until="domcontentloaded")
+    except Exception as e:
+        raise SiteUnavailable(f"A(z) {what} nem töltődött be: {str(e).splitlines()[0]}")
+    if response and (response.status >= 500 or response.status == 429):
+        raise SiteUnavailable(f"A szerver hibát adott vissza a(z) {what} betöltésekor ({describe_page(page, response)})")
+    return response
 
 
 def download_schedule():
@@ -54,31 +99,40 @@ def download_schedule():
             page.set_default_timeout(30000)
 
             print("Bejelentkezés...")
-            response = page.goto(LOGIN_URL, wait_until="domcontentloaded")
+            response = open_page(page, LOGIN_URL, "bejelentkező oldal")
             # Az űrlap elején egy rejtett csrf mező van, ezért név szerint keressük a mezőket
             email_field = page.locator("#emailcim")
             password_field = page.locator("#password")
             try:
                 email_field.wait_for(state="visible", timeout=30000)
             except Exception:
-                body = page.locator("body").inner_text(timeout=5000)[:200].replace("\n", " ")
-                raise RuntimeError(f"Nem jelent meg a bejelentkező űrlap ({describe_page(page, response)}, szöveg: \"{body}\")")
+                try:
+                    body = page.locator("body").inner_text(timeout=5000)[:200].replace("\n", " ")
+                except Exception:
+                    body = ""
+                details = f"{describe_page(page, response)}, szöveg: \"{body}\""
+                if "karbantart" in body.lower() or "maintenance" in body.lower():
+                    raise SiteUnavailable(f"A WebInfo karbantartás alatt van ({details})")
+                raise PageChanged(f"Nem található a bejelentkező űrlap ({details})")
 
             email_field.fill(EMAIL)
             password_field.fill(PASSWORD)
 
-            with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                page.locator('input[type="submit"]').first.click()
+            try:
+                with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                    page.locator('input[type="submit"]').first.click()
+            except Exception as e:
+                raise SiteUnavailable(f"Bejelentkezés után nem válaszolt a szerver: {str(e).splitlines()[0]}")
 
             if page.locator("#password").count() > 0:
-                raise LoginError("Sikertelen bejelentkezés (rossz e-mail/jelszó?)")
+                raise LoginError("A WebInfo nem fogadta el az e-mail címet vagy a jelszót.")
 
             print("📅 Webinfo megnyitása...")
-            response = page.goto(SCHEDULE_URL, wait_until="domcontentloaded")
+            response = open_page(page, SCHEDULE_URL, "beosztás oldal")
             try:
                 page.wait_for_selector(TABLE_SELECTOR, timeout=30000)
             except Exception:
-                raise RuntimeError(f"Nem található a beosztás táblázat ({describe_page(page, response)})")
+                raise PageChanged(f"Nem található a beosztás táblázat ({describe_page(page, response)})")
 
             return page.content()
         finally:
@@ -89,19 +143,23 @@ def run_sync():
     print("BeoSync futtatása...")
 
     if not EMAIL or not PASSWORD:
-        print("Hiba: Nem találhatók a bejelentkezési adatok a környezeti változókban.")
-        sys.exit(1)
+        finish("error", "Hiányzó bejelentkezési adatok",
+               "A MY_EMAIL vagy MY_PASSWORD titok nincs beállítva. "
+               "Teendő: GitHubon a repó Settings → Secrets and variables → Actions oldalán add meg őket.")
 
     html_content = None
+    last_error = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             html_content = download_schedule()
             break
         except LoginError as e:
             # Rossz jelszónál nem próbálkozunk újra, nehogy zárolják a fiókot
-            print(f"Hiba: {e}")
-            sys.exit(1)
+            finish("error", "Sikertelen bejelentkezés",
+                   f"{e} Teendő: ellenőrizd, hogy be tudsz-e lépni a WebInfóba, és ha jelszót cseréltél, "
+                   "frissítsd a MY_PASSWORD titkot a repó Settings → Secrets and variables → Actions oldalán.")
         except Exception as e:
+            last_error = e
             print(f"Hiba a letöltéskor ({attempt}/{MAX_ATTEMPTS}. próbálkozás): {e}")
             if attempt < MAX_ATTEMPTS:
                 wait = RETRY_DELAY_SECONDS * attempt
@@ -109,21 +167,31 @@ def run_sync():
                 time.sleep(wait)
 
     if html_content is None:
-        print("Hiba: a WebInfo oldal többszöri próbálkozásra sem volt elérhető.")
-        sys.exit(1)
+        if isinstance(last_error, SiteUnavailable):
+            finish("warning", "A WebInfo most nem elérhető",
+                   f"Valószínűleg karbantartás vagy átmeneti szerverhiba. Nincs teendő: a naptár nem változott, "
+                   f"a következő futás pótolja. Részletek: {last_error}")
+        if isinstance(last_error, PageChanged):
+            finish("error", "Megváltozott a WebInfo felülete",
+                   f"A szkript nem ismeri fel az oldalt, a kódot igazítani kell. A naptár nem változott. "
+                   f"Részletek: {last_error}")
+        finish("error", "Ismeretlen hiba",
+               f"Váratlan hiba történt, érdemes megnézni a futás naplóját. A naptár nem változott. "
+               f"Részletek: {last_error}")
 
     soup = BeautifulSoup(html_content, "html.parser")
     table = soup.select_one(TABLE_SELECTOR)
 
     if not table:
-        print("Hiba: Nem található táblázat.")
-        sys.exit(1)
+        finish("error", "Megváltozott a WebInfo felülete",
+               "Nem található a beosztás táblázat. A naptár nem változott.")
 
     calendar = Calendar()
     rows = table.find_all("tr")
 
     current_date_str = None
     added_events = 0
+    day_rows = 0
 
     for row in rows:
         cols = row.find_all(["td", "th"])
@@ -136,6 +204,7 @@ def run_sync():
         date_match = re.search(r"(\d{4})\.\s*(\d{2})\.\s*(\d{2})\.", first_col)
 
         if date_match:
+            day_rows += 1
             current_date_str = f"{date_match.group(1)}-{date_match.group(2)}-{date_match.group(3)}"
             group_text = col_texts[1] if len(col_texts) > 1 else ""
             shift_text = col_texts[2] if len(col_texts) > 2 else ""
@@ -169,13 +238,18 @@ def run_sync():
 
     if added_events == 0:
         # Ne írjuk felül a meglévő naptárat üres eredménnyel
-        print("Hiba: egyetlen műszak sem olvasható ki, a naptárfájl nem változik.")
-        sys.exit(1)
+        if day_rows > 0:
+            finish("warning", "Nincs műszak a beosztásban",
+                   f"A WebInfo havi beosztásában {day_rows} nap szerepel, de mind pihenőnap. "
+                   "Ha ez így helyes, nincs teendő. A naptár nem változott.")
+        finish("error", "Megváltozott a WebInfo felülete",
+               "A beosztás táblázatából egyetlen nap sem olvasható ki, a kódot igazítani kell. "
+               "A naptár nem változott.")
 
     with open(OUTPUT_FILENAME, "w", encoding="utf-8") as f:
         f.writelines(calendar.serialize_iter())
 
-    print(f"Mentve: {OUTPUT_FILENAME} ({added_events} műszak)")
+    notify("notice", "Naptár frissítve", f"{added_events} műszak mentve a(z) {OUTPUT_FILENAME} fájlba.")
 
 
 if __name__ == "__main__":
